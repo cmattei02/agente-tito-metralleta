@@ -30,3 +30,6 @@ next-env.d.ts
 # --- temporales ---
 *.log
 .claude/
+
+# Prototipo Python previo (archivado, no se versiona)
+_prototipo-python/

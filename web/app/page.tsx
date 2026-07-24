@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { AggressionScore, ConvictionScore, FlowRow } from "@/lib/flow";
 import type { ChainEvent, ChainMeta, CompanyInfo, DailyBar, Row } from "@/lib/types";
 import type { StructureScore } from "@/lib/structure";
@@ -34,6 +34,8 @@ import ValidationCard from "./components/ValidationCard";
 import FlowPriceChart from "./components/FlowPriceChart";
 import OptionChainTable from "./components/OptionChainTable";
 import ChartPanel from "./ChartPanel";
+import TechnicalChart from "./components/TechnicalChart";
+import AnalysisHistoryCard from "./components/AnalysisHistoryCard";
 
 interface FlowMeta { ticker: string; notableCount: number; shown: number }
 type FlowEvent =
@@ -75,10 +77,78 @@ export default function Dashboard() {
   const [notable, setNotable] = useState<FlowRow[] | null>(null);
   const [flowMeta, setFlowMeta] = useState<FlowMeta | null>(null);
 
+  const [historySaved, setHistorySaved] = useState(0);
+
   const [chainErr, setChainErr] = useState<string | null>(null);
   const [flowErr, setFlowErr] = useState<string | null>(null);
   const [showChain, setShowChain] = useState(false);
   const [horizonDays, setHorizonDays] = useState(20);
+
+  // Memoria del agente: guarda la foto de cada análisis para poder comparar
+  // el mismo ticker en el tiempo y unos tickers contra otros. Se dispara cuando
+  // el análisis ya no está en curso y hay al menos una categoría puntuada.
+  useEffect(() => {
+    if (!ticker || busy) return;
+    const cats: [keyof typeof subScores, number | null | undefined][] = [
+      ["agresividad", aggScore?.score],
+      ["conviccion", conviction?.score],
+      ["inusualidad", unusuality?.score],
+      ["estructura", structure?.score],
+      ["contextoIv", ivContext?.score],
+      ["confirmacion", validation?.score],
+    ];
+    const subScores = {
+      agresividad: aggScore?.score ?? null,
+      conviccion: conviction?.score ?? null,
+      inusualidad: unusuality?.score ?? null,
+      estructura: structure?.score ?? null,
+      contextoIv: ivContext?.score ?? null,
+      confirmacion: validation?.score ?? null,
+    };
+    if (cats.every(([, v]) => v == null)) return; // nada que guardar todavía
+
+    // Mismos pesos que el ScorecardPanel; si falta alguna categoría, el total
+    // se deja en null en vez de inventar un puntaje sobre 100 incompleto.
+    const WEIGHTS: Record<string, number> = {
+      agresividad: 20, conviccion: 20, inusualidad: 20,
+      estructura: 15, contextoIv: 10, confirmacion: 15,
+    };
+    const allPresent = Object.values(subScores).every((v) => v != null);
+    const total = allPresent
+      ? Math.round(
+          Object.entries(subScores).reduce(
+            (s, [k, v]) => s + ((v as number) / 10) * WEIGHTS[k], 0,
+          ),
+        )
+      : null;
+
+    const controller = new AbortController();
+    fetch("/api/analysis", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: controller.signal,
+      body: JSON.stringify({
+        ticker,
+        total,
+        price: company?.price ?? null,
+        scores: subScores,
+        metrics: {
+          notionalTotal: structure?.notional?.total ?? null,
+          avgNotionalPerStrike: structure?.notional?.avgPerStrike ?? null,
+          callPct: structure?.strikes?.callPct ?? null,
+          exceededOi: structure?.volOI?.exceeded ?? null,
+          unusualCount: unusuality?.unusualCount ?? null,
+          tradesAnalyzed: notable?.length ?? null,
+          lowLiquidity: structure?.notional?.lowLiquidity ?? null,
+        },
+      }),
+    })
+      .then((r) => r.ok && setHistorySaved((n) => n + 1))
+      .catch(() => {
+        /* guardar el historial nunca debe romper la vista */
+      });
+    return () => controller.abort();
+  }, [ticker, busy, aggScore, conviction, unusuality, structure, ivContext, validation, company, notable]);
 
   const chainEs = useRef<EventSource | null>(null);
   const flowEs = useRef<EventSource | null>(null);
@@ -207,6 +277,30 @@ export default function Dashboard() {
 
   const addStep = (s: string) => setSteps((p) => (p[p.length - 1] === s ? p : [...p, s]));
 
+  /**
+   * Barras diarias con reintentos. Se piden justo después de paginar la cadena,
+   * que es cuando el límite de Massive está saturado: al primer intento suele
+   * devolver 502 y antes eso dejaba `bars` en [] — sin GEX, sin Strike Walls y
+   * sin heatmap, en silencio.
+   */
+  function loadDailyBars(tk: string, attempt = 0) {
+    fetch(`/api/history?ticker=${encodeURIComponent(tk)}`)
+      .then((r) => r.json())
+      .then((h) => {
+        const list = Array.isArray(h.bars) ? h.bars : [];
+        if (list.length > 0) return setBars(list);
+        if (attempt < 4) {
+          setTimeout(() => loadDailyBars(tk, attempt + 1), 1500 * (attempt + 1));
+        } else {
+          setBars([]); // agotados los reintentos: seguimos sin gráfica
+        }
+      })
+      .catch(() => {
+        if (attempt < 4) setTimeout(() => loadDailyBars(tk, attempt + 1), 1500 * (attempt + 1));
+        else setBars([]);
+      });
+  }
+
   function runSearch(t: string) {
     const tk = t.trim().toUpperCase();
     if (!tk || busy) return;
@@ -241,9 +335,10 @@ export default function Dashboard() {
         setChainRows(d.rows); setChainMeta(d.meta); setStructure(d.structure ?? null);
         setChainHistory(d.history ?? []);
         chainDoneRef.current = true; finish(); c.close();
-        fetch(`/api/history?ticker=${encodeURIComponent(d.meta.ticker)}`)
-          .then((r) => r.json()).then((h) => setBars(Array.isArray(h.bars) ? h.bars : []))
-          .catch(() => setBars([]));
+        // Las barras alimentan GEX, Strike Walls y el heatmap. Esta llamada cae
+        // justo tras paginar la cadena, cuando el límite de Massive está al
+        // tope, así que se reintenta en vez de rendirse con [].
+        loadDailyBars(d.meta.ticker);
       } else if (d.type === "error") { setChainErr(d.message); chainDoneRef.current = true; finish(); c.close(); }
     };
     c.onerror = () => { chainDoneRef.current = true; finish(); c.close(); };
@@ -363,6 +458,8 @@ export default function Dashboard() {
                 {chainRows && top5.length > 0 && bars !== null && (
                   <ChartPanel ticker={chainMeta!.ticker} bars={bars} contracts={top5} />
                 )}
+                {ticker && <TechnicalChart ticker={ticker} price={company?.price ?? null} />}
+                {ticker && <AnalysisHistoryCard ticker={ticker} refreshKey={historySaved} />}
                 {chainRows && chainMeta && (
                   <div>
                     <h2 className="clusters-title" style={{ cursor: "pointer" }} onClick={() => setShowChain((v) => !v)}>

@@ -2,6 +2,8 @@
 // Auth por cookie de sesión (MARKETSNACK_COOKIE en .env.local). Ver SCOREDCARD/Scoredcard.md.
 
 import type { RawTrade } from "./flow";
+import { absorbSetCookie, getLiveCookie } from "./cookieStore";
+import { cacheKey, readFlowCache, writeFlowCache } from "./flowCache";
 
 const BASE_URL = "https://app.marketsnack.com";
 
@@ -14,14 +16,18 @@ export class MarketSnackError extends Error {
   }
 }
 
-function cookie(): string {
-  const c = process.env.MARKETSNACK_COOKIE;
-  if (!c || !c.trim()) {
+/**
+ * Cookie a usar: la viva (auto-refrescada en disco) o, la primera vez, la de
+ * .env.local. Ver lib/cookieStore.ts.
+ */
+async function cookie(): Promise<string> {
+  const c = await getLiveCookie();
+  if (!c) {
     throw new MarketSnackError(
       "Falta MARKETSNACK_COOKIE en .env.local. Copia tu cookie de sesión de app.marketsnack.com.",
     );
   }
-  return c.trim();
+  return c;
 }
 
 export interface FetchFlowOptions {
@@ -50,7 +56,21 @@ export async function fetchFlow(
   if (!clean) throw new MarketSnackError("Ticker vacío.");
   const period = opts.period ?? "5d";
   const maxPages = opts.maxPages ?? 10;
-  const cookieHeader = cookie();
+
+  // Caché primero: cada consulta a MarketSnack rota la sesión y expulsa al
+  // usuario de su propio navegador (solo admite una sesión). Reutilizar lo ya
+  // descargado es lo que le permite tener MarketSnack abierto sin que la app
+  // se lo cierre. Ver lib/flowCache.ts.
+  const key = cacheKey(clean, [period, opts.minPremium, opts.targetDays, maxPages]);
+  const cached = await readFlowCache(key);
+  if (cached) {
+    // Se avisa igual por onPage para que la UI muestre progreso coherente.
+    await opts.onPage?.(cached.pages, cached.trades.length);
+    return { trades: cached.trades, pages: cached.pages, truncated: cached.truncated };
+  }
+  // `let` porque cada respuesta puede traer la sesión rotada y la reemplazamos
+  // en caliente, así las páginas siguientes ya usan la cookie fresca.
+  let cookieHeader = await cookie();
 
   const trades: RawTrade[] = [];
   let token: string | null = null;
@@ -77,6 +97,10 @@ export async function fetchFlow(
       cache: "no-store",
       redirect: "manual",
     });
+
+    // Auto-refresco: MarketSnack rota la sesión en cada respuesta. Si no
+    // absorbemos ese Set-Cookie, la cookie guardada envejece y acaba rechazada.
+    cookieHeader = await absorbSetCookie(cookieHeader, res);
 
     // Sesión inválida/expirada → MarketSnack redirige a /login o responde 401.
     if (res.status === 401 || res.status === 403 || (res.status >= 300 && res.status < 400)) {
@@ -111,5 +135,6 @@ export async function fetchFlow(
     }
   } while (token);
 
+  await writeFlowCache(key, clean, { trades, pages: page, truncated });
   return { trades, pages: page, truncated };
 }

@@ -125,18 +125,28 @@ interface StockSnapshot {
   prevDay?: { c?: number };
 }
 
+/** Backoff ante 429. La paginación de la cadena satura el límite del plan y
+ *  arrastra a las llamadas que van justo detrás (barras, compañía…). */
+const RETRY_DELAYS_MS = [700, 1800, 4000];
+
 async function getJson<T>(path: string): Promise<T | null> {
   const key = apiKey();
-  const res = await fetch(`${BASE_URL}${path}`, {
-    headers: { Authorization: `Bearer ${key}` },
-    cache: "no-store",
-  });
-  if (res.status === 404) return null;
-  if (!res.ok) {
-    const body = await res.text().catch(() => "");
-    throw new MassiveError(describeStatus(res.status, "", body), res.status);
+  for (let attempt = 0; ; attempt++) {
+    const res = await fetch(`${BASE_URL}${path}`, {
+      headers: { Authorization: `Bearer ${key}` },
+      cache: "no-store",
+    });
+    if (res.status === 404) return null;
+    if (res.status === 429 && attempt < RETRY_DELAYS_MS.length) {
+      await new Promise((r) => setTimeout(r, RETRY_DELAYS_MS[attempt]));
+      continue;
+    }
+    if (!res.ok) {
+      const body = await res.text().catch(() => "");
+      throw new MassiveError(describeStatus(res.status, "", body), res.status);
+    }
+    return (await res.json()) as T;
   }
-  return (await res.json()) as T;
 }
 
 /** Detalles de referencia + snapshot de precio, combinados en CompanyInfo. */
@@ -183,6 +193,8 @@ interface AggBar {
   h: number;
   l: number;
   c: number;
+  v?: number; // volumen
+  vw?: number; // volume-weighted average price
 }
 
 function toDateStr(ms: number): string {
@@ -198,7 +210,10 @@ export async function fetchDailyBars(ticker: string, days = 365): Promise<DailyB
     `/v2/aggs/ticker/${encodeURIComponent(clean)}/range/1/day/` +
     `${toDateStr(from.getTime())}/${toDateStr(to.getTime())}` +
     `?adjusted=true&sort=asc&limit=500`;
-  const json = await getJson<{ results?: AggBar[] }>(path).catch(() => null);
+  // Sin .catch: si Massive falla (429, red…) el error debe subir para que la
+  // ruta responda 502. Tragarlo devolvía [] y la UI no podía distinguir
+  // "sin datos" de "límite de tasa" — dejaba GEX y Strike Walls en blanco.
+  const json = await getJson<{ results?: AggBar[] }>(path);
   const bars = json?.results ?? [];
   return bars.map((b) => ({
     time: toDateStr(b.t),
@@ -231,6 +246,8 @@ export async function fetchBars(
     high: b.h,
     low: b.l,
     close: b.c,
+    volume: b.v,
+    vwap: b.vw,
   }));
 }
 

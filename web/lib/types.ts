@@ -92,6 +92,10 @@ export interface TfBar {
   high: number;
   low: number;
   close: number;
+  /** Volumen de la barra (histograma y volumen relativo). */
+  volume?: number;
+  /** Precio medio ponderado por volumen de la barra (indicador VWAP). */
+  vwap?: number;
 }
 
 // ---- Eventos SSE ----

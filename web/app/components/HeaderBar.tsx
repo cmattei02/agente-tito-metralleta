@@ -3,6 +3,7 @@
 import { useState } from "react";
 import type { CompanyInfo } from "@/lib/types";
 import { pct, px } from "../format";
+import ThemeToggle from "./ThemeToggle";
 
 const QUICK = ["TSLA", "NVDA", "SPY", "AAPL"];
 
@@ -66,6 +67,7 @@ export default function HeaderBar({
           </>
         )}
         <a className="hb-link" href="/flow">Time &amp; Sales →</a>
+        <ThemeToggle />
       </div>
     </div>
   );
