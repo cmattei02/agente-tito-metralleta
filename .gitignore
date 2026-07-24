@@ -33,3 +33,5 @@ next-env.d.ts
 
 # Prototipo Python previo (archivado, no se versiona)
 _prototipo-python/
+# --- artefactos internos del agente (planes/briefs/reports de desarrollo) ---
+.superpowers/
